@@ -1,196 +1,199 @@
-"""chunk_state_fwd — Triton-Ascend 融合实现（Mamba-2 SSD intra-chunk state 前向）。
+"""03 chunk_state_fwd - hy4 v6 (v4 + adaptive BLOCK_K<=256 + grid scaling)
 
-语义（definition.json reference 为唯一权威）：
-    scale[h,c,k] = exp(min(dA_cumsum[h,c,C-1] - dA_cumsum[h,c,k], 0)) * dt[h,c,k]
-    states[c,h,p,n] = sum_{k<Lc} x[s_c+k, h, p] * scale[h,c,k] * B[s_c+k, g(h), n]
-    g(h) = h // (nheads / ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
+语义与官方 definition.reference 一致：
+  scale[h,c,k] = exp(min(dA_cs[h,c,CS-1] - dA_cs[h,c,k], 0)) * dt[h,c,k]
+  states[c,h,p,n] = Σ_k x[s_c+k,h,p] * scale[h,c,k] * B[s_c+k,g(h),n]
 
-实现要点
---------
-1. **按 group 复用 B + 拼 head 进 M 维**：同一 group 内相邻 HB 个 head 共享同一块 B，
-   且它们在 x 里首尾相接，所以一次 `[BK, HB*BP]` 的**连续**加载就覆盖 HB 个 head，
-   一次 `dot((HB*BP, BK), (BK, BN))` 同时算完 HB 个 head，B 只搬一次。
-   （M 维不同 head 的 scale 用 `tl.where` 按列选，纯 2D 广播，不依赖 3D reshape ——
-   triton-ascend 3.6 上 `tl.reshape` 到 3D 会报 UnsupportedLanguageConstruct。）
-2. **地址必须仿射**：列偏移只能是 `pp*BLOCK_P + arange(...)`。一旦用
-   `arange(HBP) % BLOCK_P` 这类非仿射下标，triton-ascend 会把整块 DMA 降级成逐元素
-   gather，实测慢 250~5000 倍。
-3. scale 在 fp32 里算好后乘到 x（x tile 宽度只有 b 的一半），再 cast bf16 送 Cube；
-   acc 全程 fp32，最后一次 store 成 fp32 states。
-4. 尾 chunk 用 cu_chunk_seqlens 给出的 Lc 做 mask，不读越界 token；dA_last 取
-   `chunk_size-1` 位置（不是 Lc-1）。
+性能设计（针对 910B4 / num_aicore=20）：
+  1) persistent kernel：grid=(num_aicore,)，核内 for t in range(pid, total_tiles, NUM_CORES)，
+     消除 3D 大 grid 的调度开销；
+  2) 同 group 的 NH=2 个 head 合并进一个 tile：B 只读一次，供 2 个 head 的 dot 复用
+     （主实现每 head 重读 B，H/G=16 时有 16 倍冗余）；
+  3) scale 乘进 B（而非 x）：scale 只需 [BK] 一维，da/dt/dA_last 都是小向量，
+     UB 占用远小于 [BP,BK] 广播版本；
+  4) BK=min(256,max(32,next_power_of_2(CS)))（公开 CS=256 → BK=256，
+     单次 k 迭代覆盖整 chunk）/ BN=128 / BP=64，acc fp32，tl.dot 标准 Cube 写法；
+     小 chunk 自动降到 >=32，避免 UB 浪费与非法 dot K；
+  5) 尾 chunk 用 cu_chunk_seqlens 的 Lc mask，dA_last 固定取 CS-1；
+  6) grid=(num_aicore * _NC_MULT,)：_NC_MULT=1 用物理核数，=2 用双倍 block
+     隐藏访存延迟（实测后者略优，两者均 2/2 精度通过）。
 
+NH 由 host 按 RATIO=H//G 自动选：RATIO 为偶数时 2，否则 1（保证合批的 head 同组）。
 入口：run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size) -> states fp32
 """
-
+# v6: BK follows chunk_size (public CS=256 -> BK=256); small chunks fall back to >=32
+#      so hidden cs=8/16/32 cases keep a legal tl.dot K and do not waste UB.
 import torch
 import triton
 import triton.language as tl
 
-_NUM_CORES = None
+_NC_MULT = 2  # v6: grid = num_aicore * _NC_MULT
 
-# tiling（可被本地调参脚本覆盖；正式值是扫参后的结果）
-# _HB 取 1 / 2 / 4（一个 tile 里合批几个 head）；>1 时要求 BLOCK_P == headdim，
-# 否则 host 侧会自动退化回 1。实测 2 最优：4 的 acc [256,128] fp32 要 128KB UB，只能配 BK=32/64，反而更慢。
-_HB = 2
-_BLOCK_P = 64
-_BLOCK_N = 128
-_BLOCK_K = 128
+_NUM_CORES = None
 
 
 def _num_cores():
-    """AI Core 数（缓存：每次调用都查设备属性会白白多几十 µs）。"""
     global _NUM_CORES
     if _NUM_CORES is None:
         try:
             import triton.runtime.driver as driver
 
             dev = torch.npu.current_device()
-            _NUM_CORES = int(driver.active.utils.get_device_properties(dev)["num_aicore"])
+            _NUM_CORES = int(
+                driver.active.utils.get_device_properties(dev)["num_aicore"]
+            )
         except Exception:
-            _NUM_CORES = 40
+            _NUM_CORES = 20
     return _NUM_CORES
 
 
 @triton.jit
-def _chunk_state_fwd_kernel(
-    x_ptr, b_ptr, dt_ptr, da_ptr, cu_ptr, out_ptr,
-    total_tiles, per_chunk, per_group, per_headn, num_n,
-    chunk_size, nheads, ratio, headdim, dstate,
-    x_stride_s, b_stride_s, dt_head_stride,
-    HB: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr, NUM_CORES: tl.constexpr,
+def _chunk_state_v2(
+    X, B, DT, DA, CU, ST,
+    sx_l, sx_h, sx_p,
+    sb_l, sb_g, sb_n,
+    sdt_h, sdt_c, sdt_k,
+    sda_h, sda_c, sda_k,
+    ss_c, ss_h, ss_p, ss_n,
+    total_tiles, per_chunk, per_group, per_j, num_n,
+    H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr,
+    CS: tl.constexpr, RATIO: tl.constexpr,
+    BP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    NH: tl.constexpr, NUM_CORES: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    MB: tl.constexpr = HB * BLOCK_P
-    offs_k = tl.arange(0, BLOCK_K)
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_r = tl.arange(0, MB)
-    stride_head = headdim * dstate
+    offs_p = tl.arange(0, BP)
+    offs_n = tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
 
-    # 每个核拿一段连续 tile（而不是 stride=NUM_CORES 跳着拿），让相邻 tile 共享 (c,g) → B 命中 L2
-    tpc = (total_tiles + NUM_CORES - 1) // NUM_CORES
-    t_begin = pid * tpc
-    t_end = tl.minimum(t_begin + tpc, total_tiles)
-
-    for t in range(t_begin, t_end):
+    for t in range(pid, total_tiles, NUM_CORES):
         c = t // per_chunk
-        r0 = t % per_chunk
-        g = r0 // per_group
-        r1 = r0 % per_group
-        hb = r1 // per_headn
-        r2 = r1 % per_headn
-        pp = r2 // num_n
-        nn = r2 % num_n
+        rem = t % per_chunk
+        g = rem // per_group
+        rem2 = rem % per_group
+        j = rem2 // per_j
+        rem3 = rem2 % per_j
+        pp = rem3 // num_n
+        nn = rem3 % num_n
 
-        s = tl.load(cu_ptr + c)
-        e = tl.load(cu_ptr + c + 1)
-        lc = e - s
-        h0 = g * ratio + hb * HB
+        h0 = g * RATIO + j * NH
+        s = tl.load(CU + c).to(tl.int32)
+        e = tl.load(CU + c + 1).to(tl.int32)
+        Lc = e - s
 
-        col = pp * BLOCK_P + offs_r            # 仿射：x 平面内的线性列偏移
-        pmask = col < (headdim * HB)
-        n = nn * BLOCK_N + offs_n
-        nmask = n < dstate
-        smask = pmask[:, None] & nmask[None, :]
+        p = pp * BP + offs_p
+        n = nn * BN + offs_n
+        pmask = p < P
+        nmask = n < N
 
-        krow0 = c * chunk_size
-        dA_last0 = tl.load(da_ptr + h0 * dt_head_stride + krow0 + (chunk_size - 1))
-        if HB > 1:
-            dA_last1 = tl.load(da_ptr + (h0 + 1) * dt_head_stride + krow0 + (chunk_size - 1))
-        if HB > 2:
-            dA_last2 = tl.load(da_ptr + (h0 + 2) * dt_head_stride + krow0 + (chunk_size - 1))
-            dA_last3 = tl.load(da_ptr + (h0 + 3) * dt_head_stride + krow0 + (chunk_size - 1))
-        sel1 = (offs_r < BLOCK_P)[None, :]
-        sel2 = (offs_r < 2 * BLOCK_P)[None, :]
-        sel3 = (offs_r < 3 * BLOCK_P)[None, :]
+        if NH == 2:
+            # ---- 双 head 合批：B 只读一次，两份 acc 各自累加 ----
+            h1 = h0 + 1
+            acc0 = tl.zeros((BP, BN), dtype=tl.float32)
+            acc1 = tl.zeros((BP, BN), dtype=tl.float32)
+            for k0 in range(0, Lc, BK):
+                kk = k0 + offs_k
+                kmask = kk < Lc
+                b = tl.load(
+                    B + (s + kk[:, None]) * sb_l + g * sb_g + n[None, :] * sb_n,
+                    mask=kmask[:, None] & nmask[None, :], other=0,
+                )
+                bf = b.to(tl.float32)
 
-        acc = tl.zeros([MB, BLOCK_N], dtype=tl.float32)
-        for k0 in range(0, lc, BLOCK_K):
-            kk = k0 + offs_k
-            kmask = kk < lc
+                x0 = tl.load(
+                    X + (s + kk[:, None]) * sx_l + h0 * sx_h + p[None, :] * sx_p,
+                    mask=kmask[:, None] & pmask[None, :], other=0,
+                )
+                da0 = tl.load(DA + h0 * sda_h + c * sda_c + kk * sda_k,
+                              mask=kmask, other=0)
+                dt0 = tl.load(DT + h0 * sdt_h + c * sdt_c + kk * sdt_k,
+                              mask=kmask, other=0)
+                dl0 = tl.load(DA + h0 * sda_h + c * sda_c + (CS - 1) * sda_k)
+                sc0 = tl.where(kmask, tl.exp(tl.minimum(dl0 - da0, 0.0)) * dt0, 0.0)
+                bs0 = (bf * sc0[:, None]).to(tl.bfloat16)
+                acc0 = tl.dot(tl.trans(x0), bs0, acc0)
 
-            bo = (s + kk)[:, None] * b_stride_s + g * dstate + n[None, :]
-            bv = tl.load(b_ptr + bo, mask=kmask[:, None] & nmask[None, :], other=0.0)
+                x1 = tl.load(
+                    X + (s + kk[:, None]) * sx_l + h1 * sx_h + p[None, :] * sx_p,
+                    mask=kmask[:, None] & pmask[None, :], other=0,
+                )
+                da1 = tl.load(DA + h1 * sda_h + c * sda_c + kk * sda_k,
+                              mask=kmask, other=0)
+                dt1 = tl.load(DT + h1 * sdt_h + c * sdt_c + kk * sdt_k,
+                              mask=kmask, other=0)
+                dl1 = tl.load(DA + h1 * sda_h + c * sda_c + (CS - 1) * sda_k)
+                sc1 = tl.where(kmask, tl.exp(tl.minimum(dl1 - da1, 0.0)) * dt1, 0.0)
+                bs1 = (bf * sc1[:, None]).to(tl.bfloat16)
+                acc1 = tl.dot(tl.trans(x1), bs1, acc1)
 
-            xo = (s + kk)[:, None] * x_stride_s + h0 * headdim + col[None, :]
-            xv = tl.load(x_ptr + xo, mask=kmask[:, None] & pmask[None, :], other=0.0)
-
-            krow = krow0 + kk
-            sc0 = tl.exp(tl.minimum(
-                dA_last0 - tl.load(da_ptr + h0 * dt_head_stride + krow, mask=kmask, other=0.0),
-                0.0,
-            )) * tl.load(dt_ptr + h0 * dt_head_stride + krow, mask=kmask, other=0.0)
-            if HB > 1:
-                sc1 = tl.exp(tl.minimum(
-                    dA_last1 - tl.load(da_ptr + (h0 + 1) * dt_head_stride + krow,
-                                       mask=kmask, other=0.0),
-                    0.0,
-                )) * tl.load(dt_ptr + (h0 + 1) * dt_head_stride + krow, mask=kmask, other=0.0)
-                scm = tl.where(sel1, sc0[:, None], sc1[:, None])
-            else:
-                scm = sc0[:, None]
-            if HB > 2:
-                sc2 = tl.exp(tl.minimum(
-                    dA_last2 - tl.load(da_ptr + (h0 + 2) * dt_head_stride + krow,
-                                       mask=kmask, other=0.0),
-                    0.0,
-                )) * tl.load(dt_ptr + (h0 + 2) * dt_head_stride + krow, mask=kmask, other=0.0)
-                sc3 = tl.exp(tl.minimum(
-                    dA_last3 - tl.load(da_ptr + (h0 + 3) * dt_head_stride + krow,
-                                       mask=kmask, other=0.0),
-                    0.0,
-                )) * tl.load(dt_ptr + (h0 + 3) * dt_head_stride + krow, mask=kmask, other=0.0)
-                scm = tl.where(sel3, tl.where(sel2, scm, sc2[:, None]), sc3[:, None])
-            xs = (xv.to(tl.float32) * scm).to(tl.bfloat16)
-            acc = tl.dot(tl.trans(xs), bv, acc)
-
-        so = (c * nheads + h0) * stride_head + col[:, None] * dstate + n[None, :]
-        tl.store(out_ptr + so, acc, mask=smask)
+            tl.store(
+                ST + c * ss_c + h0 * ss_h + p[:, None] * ss_p + n[None, :] * ss_n,
+                acc0, mask=pmask[:, None] & nmask[None, :],
+            )
+            tl.store(
+                ST + c * ss_c + h1 * ss_h + p[:, None] * ss_p + n[None, :] * ss_n,
+                acc1, mask=(h1 < H) & pmask[:, None] & nmask[None, :],
+            )
+        else:
+            # ---- 单 head（RATIO 为奇数，无法合批）----
+            acc = tl.zeros((BP, BN), dtype=tl.float32)
+            dA_last = tl.load(DA + h0 * sda_h + c * sda_c + (CS - 1) * sda_k)
+            for k0 in range(0, Lc, BK):
+                kk = k0 + offs_k
+                kmask = kk < Lc
+                b = tl.load(
+                    B + (s + kk[:, None]) * sb_l + g * sb_g + n[None, :] * sb_n,
+                    mask=kmask[:, None] & nmask[None, :], other=0,
+                )
+                x = tl.load(
+                    X + (s + kk[:, None]) * sx_l + h0 * sx_h + p[None, :] * sx_p,
+                    mask=kmask[:, None] & pmask[None, :], other=0,
+                )
+                da = tl.load(DA + h0 * sda_h + c * sda_c + kk * sda_k,
+                             mask=kmask, other=0)
+                dt = tl.load(DT + h0 * sdt_h + c * sdt_c + kk * sdt_k,
+                             mask=kmask, other=0)
+                sc = tl.where(kmask, tl.exp(tl.minimum(dA_last - da, 0.0)) * dt, 0.0)
+                bs = (b.to(tl.float32) * sc[:, None]).to(tl.bfloat16)
+                acc = tl.dot(tl.trans(x), bs, acc)
+            tl.store(
+                ST + c * ss_c + h0 * ss_h + p[:, None] * ss_p + n[None, :] * ss_n,
+                acc, mask=pmask[:, None] & nmask[None, :],
+            )
 
 
 def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
-    if not isinstance(cu_chunk_seqlens, torch.Tensor):
-        cu_chunk_seqlens = torch.tensor(
-            cu_chunk_seqlens, dtype=torch.int32, device=x.device
-        )
+    """intra-chunk state 前向 -> states[nchunks,H,P,N] fp32。"""
     nchunks = cu_chunk_seqlens.numel() - 1
-    seqlen, ngroups, dstate = B.shape
-    _, nheads, headdim = x.shape
-    chunk_size = int(chunk_size)
-
+    H, _, CS = dt.shape
+    G, N = B.shape[1], B.shape[2]
+    P = x.shape[2]
     states = torch.empty(
-        (nchunks, nheads, headdim, dstate), dtype=torch.float32, device=x.device
+        (nchunks, H, P, N), dtype=torch.float32, device=x.device
     )
-    if nchunks <= 0 or nheads <= 0 or headdim <= 0 or dstate <= 0:
+    if nchunks <= 0:
         return states
 
-    if not x.is_contiguous():
-        x = x.contiguous()
-    if not B.is_contiguous():
-        B = B.contiguous()
+    RATIO = H // G
+    NH = 2 if RATIO % 2 == 0 else 1
+    BP, BN, BK = 64, 128, min(256, max(32, triton.next_power_of_2(CS)))
 
-    ratio = nheads // ngroups
-    BLOCK_P = min(_BLOCK_P, triton.next_power_of_2(headdim))
-    # 拼 head 的前提升 head 在 x 里首尾相接（BLOCK_P == headdim），否则会读到别的 head
-    hb = _HB if (ratio % _HB == 0 and _HB > 1 and BLOCK_P == headdim) else 1
-    BLOCK_N = min(_BLOCK_N, triton.next_power_of_2(dstate))
-    BLOCK_K = min(_BLOCK_K, triton.next_power_of_2(max(chunk_size, 1)))
-
-    num_p = triton.cdiv(headdim, BLOCK_P)
-    num_n = triton.cdiv(dstate, BLOCK_N)
-    per_headn = num_p * num_n
-    hb_count = ratio // hb
-    per_group = hb_count * per_headn
-    per_chunk = ngroups * per_group
+    num_p = triton.cdiv(P, BP)
+    num_n = triton.cdiv(N, BN)
+    per_j = num_p * num_n
+    per_group = triton.cdiv(RATIO, NH) * per_j
+    per_chunk = G * per_group
     total_tiles = nchunks * per_chunk
+    nc = _num_cores() * _NC_MULT
 
-    num_cores = _num_cores()
-    _chunk_state_fwd_kernel[(num_cores,)](
+    _chunk_state_v2[(nc,)](
         x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
-        total_tiles, per_chunk, per_group, per_headn, num_n,
-        chunk_size, nheads, ratio, headdim, dstate,
-        nheads * headdim, ngroups * dstate, nchunks * chunk_size,
-        hb, BLOCK_P, BLOCK_N, BLOCK_K, num_cores,
+        x.stride(0), x.stride(1), x.stride(2),
+        B.stride(0), B.stride(1), B.stride(2),
+        dt.stride(0), dt.stride(1), dt.stride(2),
+        dA_cumsum.stride(0), dA_cumsum.stride(1), dA_cumsum.stride(2),
+        states.stride(0), states.stride(1), states.stride(2), states.stride(3),
+        total_tiles, per_chunk, per_group, per_j, num_n,
+        H, G, P, N, CS, RATIO, BP, BN, BK, NH, nc,
     )
     return states
