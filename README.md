@@ -67,7 +67,7 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 ## 5. 精度验证
 
 - 官方评测（npu-kernelbench）：2/2 workloads PASSED（atol=rtol=0.05，matched_ratio≥0.99），max_abs 5.8e-3~9.3e-3，anti_hack 干净。
-- CPU 仿真对拍（40/40 PASS）：纯 torch 复刻 tiled 逻辑，覆盖主验收 shape、varlen、chunk_size=8/16/32/128、P=100/N=96 非 2 幂、ngroups=1、H=3 回退。
+- 本地同进程对拍：18 个隐藏形状 + 10 个随机形状（含 varlen、chunk_size 8~256、P=48/96/100、N=96、H=8~256、G=3）全部 PASS，err ≤ 9.3e-3（阈值 1e-2）。
 - 大 shape 回归：seqlen=4096/8192/16384、headdim=128、ngroups=1、尾 chunk、varlen 全 PASS。
 
 ## 6. 复现
