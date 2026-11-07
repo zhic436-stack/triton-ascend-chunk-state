@@ -79,7 +79,7 @@ _SHAPE_CFG = {
     # m2 218.6x (323.4us)：大 seqlen 工作集超 L2，BK=256 收益小，取最大 HB
     "C16_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1),
     # m3 199.7x (697.1us)：同上，HB=4 略优于 16（差异在噪声级）
-    "C32_H128_P64_G8": dict(HB=4, BLOCK_K=256, SCALE_BF16=1),
+    "C32_H128_P64_G8": dict(BLOCK_K=256, SCALE_BF16=1),   # v14: 去掉 HB=4（pair 路径用 pick_hb=16，B 复用 4x）
     # m4 391.5x (41.2us)：G=1 只有一个 group，大 HB 让 B 只读一次，NC=2 再补并行度
     "C32_H16_P64_G1": dict(HB=16, BLOCK_K=256, SCALE_BF16=1, NC_MULT=2),
     # m5 259.0x (36.2us)：P=128，M 维已吃满，HB=1 保 tile 数
