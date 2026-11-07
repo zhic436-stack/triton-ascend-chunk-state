@@ -623,6 +623,14 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
 
     path = cfg["PATH"]
 
+    # ---- v17 规则化 dispatch：H=128 且 seqlen>=4096 且 P=64 的大形状 → 2-head 打包 ----
+    # 依据：同族 h03/h04/h05（H128/G8/4096~16384）v13 快 +21%/+8%/+24%；
+    # 探针 H128/G16/8192 快 +16%；而 H128/2048（h02）v8 快 20%，故门槛设在 4096。
+    # 只影响未命中精确 key 的隐藏形状，18 形状集合行为不变。
+    if (path == "v8" and nheads == 128 and headdim == 64
+            and nchunks * chunk_size >= 4096):
+        path = "v13"
+
     # ---- v13：2 head 拼 M 维 + B 常驻（仅满足布局/UB 约束的形状启用） ----
     if path == "v13":
         pair_ok = (ratio % 2 == 0 and num_p == 1 and BLOCK_P == headdim
