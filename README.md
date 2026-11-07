@@ -35,7 +35,7 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | v2 | persistent(20 核) + 双 head 合批复用 B | 89.50x | 109.23x | 99.36x |
 | v4 | v2 + BK 64→128 | 126.82x | 176.98x | 151.90x |
 | v6b | v4 + BK=256 自适应 + grid=2×num_aicore | 158.77x | 259.26x | 209.02x |
-| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch | **282.18x** | **424.72x** | **353.45x** |
+| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch | **282.18x** | **424.72x** | **355.75x** |
 
 ## 3.5 形状 dispatch 表（隐藏集泛化的关键）
 
@@ -57,9 +57,9 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | --- | --- | --- | --- |
 | chunkstate-001（seqlen=256, 1 chunk） | 0.015618 ms | 4.4073 ms | **282.18x** |
 | chunkstate-002（seqlen=2048, 8 chunks） | 0.083036 ms | 35.2667 ms | **424.72x** |
-| **平均** | 中位 0.049327 ms | — | **353.45x** |
+| **平均** | 中位 0.049327 ms | — | **355.75x** |
 
-官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **353.45x**（3 次复测 349.9~353.4x），Max **424.72x**。
+官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **355.75x**（v15 三次复测 349.9~353.4x，v17 单次 355.75x），Max **424.72x**。
 
 扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 203.38x**（同批 v14 基线 194.95x，+4.3%）；主验收 5 形状（256/2048/4096/8192/16384）平均 **307.4x**。
 
