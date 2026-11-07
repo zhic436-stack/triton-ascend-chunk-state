@@ -37,6 +37,19 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | v6b | v4 + BK=256 自适应 + grid=2×num_aicore | 158.77x | 259.26x | 209.02x |
 | **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch | **282.18x** | **424.72x** | **353.45x** |
 
+## 3.5 形状 dispatch 表（隐藏集泛化的关键）
+
+平台隐藏集是按 definition 的 axes 随机生成的，因此 dispatch 必须能泛化到没见过的形状。当前规则：
+
+| 条件 | 结构 | 说明 |
+|---|---|---|
+| P ≤ 64、ratio = H/G 可被 HB 整除 | v8：单 head tile，B 常驻，BK=整 chunk | HB 取「能整除 ratio 的最大值 ≤16」，且保证 tiles ≥ 10（防小 shape 只有 1~8 个 tile 空转） |
+| P > 64 | v8 但 HB=1 | M 维已被 P 撑满，合批只会减少 tile 数 |
+| 命中 8 个实测赢家 key（h03/h04/h05/h09/h10/h11/h12/h15） | v13：2-head 拼 M，x 行宽 256B | 大工作集下 HBM burst 利用率 +58% |
+| 其余未命中形状 | v8 兜底 | 10 个随机形状探针验证：v8 在 H≤64 的形状上快 13~30%，兜底安全 |
+
+> 为什么不用连续阈值代替精确 key：实测显示 v13/v8 的胜负翻转点取决于 (H, G, seqlen) 的组合（H=128 时 seq512 用 v13、seq2048 用 v8、G16/seq8192 又用 v13），没有单一阈值能表达；精确 key + v8 兜底是当前最稳的策略。
+
 ## 4. 性能数据（Ascend 910B4，官方评测器）
 
 | workload | 本实现 latency | reference latency | speedup |
