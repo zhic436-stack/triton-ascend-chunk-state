@@ -1,4 +1,14 @@
-"""chunk_state_fwd — mix：v13 打包路径按 C_H_P_G 精确 key 混合到 s3（用户 17:53）
+"""chunk_state_fwd — v13_dispatch：只在 8 个实测赢的形状启用 v13（基于 s3）
+
+轮次 13 整包 A/B（18:00 出数）：v13 全量 189.57x vs 同批 s3 187.03x（+1.36%），
+但 5 个形状 >5% 退化（h01/h02/h06/h08/h14），8 个形状 >5% 加速
+（h03/h04/h05/h09/h10/h11/h12/h15）。赢输完全分离 → 按精确 shape key
+只在这 8 个形状上打开 PATH=v13，其余 11 个形状逐字回退 s3 的 v8 路径。
+本候选不改 v13 的 kernel 实现，只改 host 侧 dispatch（默认 PATH=v8 + 8 条 cfg）。
+
+--- 以下为 v13 / s3 原文 ---
+
+chunk_state_fwd — v13：2 head 拼 M 维 + B 常驻 UB + bf16 scale（基于 s3）
 
 v13 = s3（hy4_combo_s3）+ deepseek 17:30 的 x 行宽探针结论：
   x 行宽 128B 的 strided 读 684GB/s，一次读同组 2 个 head（256B 行）1083GB/s。
@@ -48,7 +58,7 @@ _NUM_CORES = None
 
 # ---- 调参旋钮（正式值 = deepseek_bresuse 的 dispatch 行为） ----
 _TUNE = dict(
-    PATH="v8",         # 混合版默认 = s3；仅 _SHAPE_CFG 命中的 7 个 key 走 v13 打包路径
+    PATH="v8",         # 默认逐字回退 s3；仅 _SHAPE_CFG 里 8 个赢家 key 打开 v13
     HB=0,              # 0 = 泛化规则：P>64→1；否则取能整除 ratio 的最大值(≤16)
     BLOCK_P=128,       # 上限，实际取 min(., next_pow2(headdim))
     BLOCK_N=128,       # 上限，实际取 min(., next_pow2(dstate))
@@ -69,25 +79,25 @@ _SHAPE_CFG = {
     # m2 218.6x (323.4us)：大 seqlen 工作集超 L2，BK=256 收益小，取最大 HB
     "C16_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1),
     # m3 199.7x (697.1us)：同上，HB=4 略优于 16（差异在噪声级）
-    "C32_H128_P64_G8": dict(PATH="v13", HB=4, BLOCK_K=256, SCALE_BF16=1),
+    "C32_H128_P64_G8": dict(HB=4, BLOCK_K=256, SCALE_BF16=1),
     # m4 391.5x (41.2us)：G=1 只有一个 group，大 HB 让 B 只读一次，NC=2 再补并行度
     "C32_H16_P64_G1": dict(HB=16, BLOCK_K=256, SCALE_BF16=1, NC_MULT=2),
     # m5 259.0x (36.2us)：P=128，M 维已吃满，HB=1 保 tile 数
     "C8_H32_P128_G8": dict(HB=1, BLOCK_K=256, SCALE_BF16=1),
-    # ---- 混合 dispatch：仅以下 7 个 key 启用 v13 的 2-head 打包路径 ----
-    # 依据 v13 vs s3 同进程头对头逐形状赢家（v13 186.8x / s3 187.7x）
-    "C64_H128_P64_G8": dict(PATH="v13"),   # h05 16384  v13 267 vs s3 191
-    "C4_H16_P32_G4": dict(PATH="v13"),     # h09 cs32   v13 193 vs s3 177
-    "C7_H16_P32_G4": dict(PATH="v13"),     # h10 cs16   v13 240 vs s3 214
-    "C8_H8_P64_G1": dict(PATH="v13"),      # h11 cs8    v13 149 vs s3 137
-    "C4_H32_P64_G8": dict(PATH="v13"),     # h12 cs128  v13 258 vs s3 238
-    "C8_H16_P32_G4": dict(PATH="v13"),     # h15 varlen8 v13 230 vs s3 212
     # [组合 s1] h08_hb1: 仅 h08_768_tail 命中 — tiles 24→48，牺牲 B 复用换并行度
     "C3_H16_P64_G8_N128_CS256": dict(HB=1),
     # [组合 s2] h14_hb1: 仅 h14_varlen 命中 — tiles 32→64
     "C4_H16_P64_G8_N128_CS256": dict(HB=1),
-    # [组合 s3] h11_hb4: 仅 h11_cs8_64 命中 — 已知同批最优：9.8us / 147.7x
-    "C8_H8_P64_G1_N128_CS8": dict(HB=4),
+    # [组合 s3] h11_hb4: 仅 h11_cs8_64 命中；轮次 13 A/B 里 v13 再 +6.5%
+    "C8_H8_P64_G1_N128_CS8": dict(HB=4, PATH="v13"),
+    # ---- [轮次 13d] 18:00 同进程 A/B 中 v13 >5% 加速的 8 个形状 ----
+    "C16_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h03 +17.2%
+    "C32_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h04 +7.8%
+    "C64_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h05 +37.0%
+    "C4_H16_P32_G4_N64_CS32": dict(PATH="v13"),       # h09 +8.6%
+    "C7_H16_P32_G4_N64_CS16": dict(PATH="v13"),       # h10 +12.5%
+    "C4_H32_P64_G8_N128_CS128": dict(PATH="v13"),     # h12 +6.4%
+    "C8_H16_P32_G4_N64_CS8": dict(PATH="v13"),        # h15 +7.4%
 }
 _OVERRIDE = None
 
