@@ -599,9 +599,10 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
     launch_kw = {"num_stages": ns} if ns > 0 else {}
 
     def pick_hb(auto_max):
-        """泛化 HB 规则（覆盖平台隐藏形状）：
+        """泛化 HB 规则（v15：加入 tile 数下限，防小 shape 只有 1~8 个 tile 空转）：
         P>64 时 M 维已 128，合批只会减少 tile 数 → HB=1；
-        P<=64 时优先 B 复用倍数，取能整除 ratio 的最大 head-block。
+        P<=64 时取能整除 ratio 的最大 HB，且保证 tile 数 >= 10（20 核的一半）。
+        h01/h06 实测：HB=16（8 tile）22.7us → HB=8（16 tile）16.1us，+41%。
         """
         hb = int(cfg["HB"])
         if hb <= 0:
@@ -611,8 +612,10 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
             else:
                 for cand in (16, 8, 4, 2, 1):
                     if cand <= ratio and ratio % cand == 0:
-                        hb = cand
-                        break
+                        tiles = nchunks * ngroups * (ratio // cand) * n_pn
+                        if tiles >= 10:
+                            hb = cand
+                            break
             hb = min(hb, auto_max)
         if ratio % hb != 0:
             hb = 1
