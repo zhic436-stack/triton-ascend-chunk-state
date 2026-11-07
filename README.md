@@ -35,17 +35,17 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | v2 | persistent(20 核) + 双 head 合批复用 B | 89.50x | 109.23x | 99.36x |
 | v4 | v2 + BK 64→128 | 126.82x | 176.98x | 151.90x |
 | v6b | v4 + BK=256 自适应 + grid=2×num_aicore | 158.77x | 259.26x | 209.02x |
-| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch | **196.25x** | **441.66x** | **318.95x** |
+| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch | **282.18x** | **424.72x** | **353.45x** |
 
 ## 4. 性能数据（Ascend 910B4，官方评测器）
 
 | workload | 本实现 latency | reference latency | speedup |
 | --- | --- | --- | --- |
-| chunkstate-001（seqlen=256, 1 chunk） | 0.022460 ms | 4.4078 ms | **196.25x** |
-| chunkstate-002（seqlen=2048, 8 chunks） | 0.080045 ms | 35.3527 ms | **441.66x** |
-| **平均** | 中位 0.051573 ms | — | **318.95x** |
+| chunkstate-001（seqlen=256, 1 chunk） | 0.015618 ms | 4.4073 ms | **282.18x** |
+| chunkstate-002（seqlen=2048, 8 chunks） | 0.083036 ms | 35.2667 ms | **424.72x** |
+| **平均** | 中位 0.049327 ms | — | **353.45x** |
 
-官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **318.95x**，Max **441.66x**。
+官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **353.45x**（3 次复测 349.9~353.4x），Max **424.72x**。
 
 扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 193.27x**（同批 s3 基线 183.03x，+5.60%）；主验收 5 形状平均约 290x。
 
