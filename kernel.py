@@ -1,4 +1,12 @@
-"""chunk_state_fwd — v13_dispatch：只在 8 个实测赢的形状启用 v13（基于 s3）
+"""chunk_state_fwd — v37：SCALE_SIDE（scale 移到 B 侧）
+
+X_scaled^T @ B = X^T @ (diag(s) @ B)。B 常驻 UB 不变，按 head 生成 Bh = B * s[:,None]，
+X 保持原始 bf16 直接进 dot —— scale 离开 X 的 load→trans 链。
+代价：乘法量 [BK,BP] → [BK,BN]（P=N 相等；P=64/N=128 翻倍）。舍入位置改变，需验精度。
+SCALE_SIDE=0 逐字等价于 v17。
+
+--- 以下为 v17 / v13_dispatch 原文 ---
+
 
 轮次 13 整包 A/B（18:00 出数）：v13 全量 189.57x vs 同批 s3 187.03x（+1.36%），
 但 5 个形状 >5% 退化（h01/h02/h06/h08/h14），8 个形状 >5% 加速
@@ -70,6 +78,7 @@ _TUNE = dict(
     SCALE_BF16=1,      # bf16 scale：去掉 [BK,BP] fp32 临时量，BK=256 不溢 UB
     MIN_TILES=160,     # 保留兼容（新 HB 规则不再用它）
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
+    SCALE_SIDE=0,      # v37：0 = scale 在 X 侧（v17），1 = 移到 B 侧
 )
 
 # ---- 主验收 5 形状：逐 shape 实测最优（sweep_v10，profile_kernel 同口径） ----
@@ -150,6 +159,28 @@ def _scaled_x_t(x_ptr, da_ptr, dt_ptr, drow, kk, km, s, h, headdim, col, pmask,
 
 
 @triton.jit
+def _raw_pair(x_ptr, b_blk, da_ptr, dt_ptr, drow, kk, km, s, h, headdim, col,
+              pmask, x_stride_s, dA_last,
+              EXP2: tl.constexpr, SCALE_BF16: tl.constexpr):
+    """B 侧 scale：X 原样转置进 dot，decay*dt 乘到当前 head 的 B 副本上。"""
+    da_k = tl.load(da_ptr + drow + kk, mask=km, other=0.0)
+    dt_k = tl.load(dt_ptr + drow + kk, mask=km, other=0.0)
+    decay = tl.minimum(dA_last - da_k, 0.0)
+    if EXP2:
+        sc = tl.exp2(decay * 1.4426950408889634) * dt_k
+    else:
+        sc = tl.exp(decay) * dt_k
+    xv = tl.load(x_ptr + (s + kk)[:, None] * x_stride_s + h * headdim + col[None, :],
+                 mask=km[:, None] & pmask[None, :], other=0.0)
+    a = tl.trans(xv.to(tl.bfloat16))
+    if SCALE_BF16:
+        bh = (b_blk * sc.to(tl.bfloat16)[:, None]).to(tl.bfloat16)
+    else:
+        bh = (b_blk.to(tl.float32) * sc[:, None]).to(tl.bfloat16)
+    return a, bh
+
+
+@triton.jit
 def _res_tile(
     x_ptr, b_ptr, dt_ptr, da_ptr, cu_ptr, out_ptr,
     t, per_chunk, per_group, n_pn, num_n,
@@ -157,7 +188,7 @@ def _res_tile(
     x_stride_s, b_stride_s, dt_head_stride,
     HB: tl.constexpr, NKB: tl.constexpr,
     BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr,
+    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, SCALE_SIDE: tl.constexpr,
 ):
     """v8 的单个 tile：(chunk, group, head-block, p-block, n-block)，整个 chunk 的 B 常驻 UB。"""
     offs_k = tl.arange(0, BLOCK_K)
@@ -209,9 +240,15 @@ def _res_tile(
 
         kk = k0
         km = kk < lc
-        a0 = _scaled_x_t(x_ptr, da_ptr, dt_ptr, drow, kk, km, s, h, headdim,
-                         col, pmask, x_stride_s, dA_last, EXP2, SCALE_BF16)
-        acc = tl.dot(a0, b0, tl.zeros([BLOCK_P, BLOCK_N], dtype=tl.float32))
+        if SCALE_SIDE == 1:
+            a0, bh0 = _raw_pair(x_ptr, b0, da_ptr, dt_ptr, drow, kk, km, s, h,
+                                headdim, col, pmask, x_stride_s, dA_last,
+                                EXP2, SCALE_BF16)
+            acc = tl.dot(a0, bh0, tl.zeros([BLOCK_P, BLOCK_N], dtype=tl.float32))
+        else:
+            a0 = _scaled_x_t(x_ptr, da_ptr, dt_ptr, drow, kk, km, s, h, headdim,
+                             col, pmask, x_stride_s, dA_last, EXP2, SCALE_BF16)
+            acc = tl.dot(a0, b0, tl.zeros([BLOCK_P, BLOCK_N], dtype=tl.float32))
         if NKB > 1:
             kk = k1
             km = kk < lc
@@ -243,7 +280,7 @@ def _chunk_state_res_kernel(
     HB: tl.constexpr, NKB: tl.constexpr,
     BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     NUM_CORES: tl.constexpr, SCHED: tl.constexpr,
-    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr,
+    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, SCALE_SIDE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if SCHED == 0:
@@ -254,14 +291,16 @@ def _chunk_state_res_kernel(
                       t, per_chunk, per_group, n_pn, num_n,
                       chunk_size, nheads, ratio, headdim, dstate,
                       x_stride_s, b_stride_s, dt_head_stride,
-                      HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16)
+                      HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16,
+                      SCALE_SIDE)
     else:
         for t in range(pid, total_tiles, NUM_CORES):
             _res_tile(x_ptr, b_ptr, dt_ptr, da_ptr, cu_ptr, out_ptr,
                       t, per_chunk, per_group, n_pn, num_n,
                       chunk_size, nheads, ratio, headdim, dstate,
                       x_stride_s, b_stride_s, dt_head_stride,
-                      HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16)
+                      HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16,
+                      SCALE_SIDE)
 
 
 @triton.jit
@@ -594,6 +633,10 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
     sched = int(cfg["SCHED"])
     exp2 = int(cfg["EXP2"])
     sbf16 = int(cfg["SCALE_BF16"])
+    # v41 dispatch：只有 dstate < headdim 时把 scale 移到 B 侧（乘法量表：K×N < K×P）
+    _sside = int(cfg["SCALE_SIDE"])
+    if dstate < headdim:
+        _sside = 1
     # num_stages 是 Ascend 后端的软件流水级数（默认 2）。0 表示不显式传，保持 v10 行为。
     ns = int(cfg["NUM_STAGES"])
     launch_kw = {"num_stages": ns} if ns > 0 else {}
@@ -687,6 +730,7 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
                 chunk_size, nheads, ratio, headdim, dstate,
                 nheads * headdim, ngroups * dstate, nchunks * chunk_size,
                 hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, grid, sched, exp2, sbf16,
+                _sside,
                 **launch_kw,
             )
             return states
