@@ -61,7 +61,7 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 
 官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **374.19x**，Max **466.78x**（官方评测自身波动 ±3%，另两次同版测得 384.51x / 378.71x）。
 
-扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 221.1x**（同批 A/B：v46.1 218.3x、v41 212.8x）；主验收 5 形状（256/2048/4096/8192/16384）平均 **307.4x**。
+扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 218.8x**（同进程逐形状 A/B 加权：v17 208.13x → v53 218.8x，+5.1%；官方 2 例同比例 355.75→374.19 = +5.2%）；主验收 5 形状（256/2048/4096/8192/16384）平均 **307.4x**。
 
 对比基线：官方 `definition.json` 中 `chunk_state_fwd_golden`（fp32 逐 chunk einsum）。题面要求 >1.2x，本实现远超门槛。
 
