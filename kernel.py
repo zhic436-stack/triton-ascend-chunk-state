@@ -85,7 +85,8 @@ _TUNE = dict(
 # ---- 主验收 5 形状：逐 shape 实测最优（sweep_v10，profile_kernel 同口径） ----
 _SHAPE_CFG = {
     # m1 441.0x (79.4us)：P=64，HB=8 在 B 复用与 tile 均衡间最优
-    "C8_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1, PATH="v13"),   # v46: h02 v13+HB16 实测 -8.59%
+    "C8_H128_P64_G8": dict(HB=8, BLOCK_K=256, SCALE_BF16=1),   # v46.1: family 回退 v41，避免未测 N/cs 泛化
+    "C8_H128_P64_G8_N128_CS256": dict(HB=16, BLOCK_K=256, SCALE_BF16=1, PATH="v13"),  # v46.1: h02 exact key
     # m2 218.6x (323.4us)：大 seqlen 工作集超 L2，BK=256 收益小，取最大 HB
     "C16_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1),
     # m3 199.7x (697.1us)：同上，HB=4 略优于 16（差异在噪声级）
