@@ -100,14 +100,14 @@ _SHAPE_CFG = {
     # [组合 s2] h14_hb1: 仅 h14_varlen 命中 — tiles 32→64
     "C4_H16_P64_G8_N128_CS256": dict(HB=1),
     # [组合 s3] h11_hb4: 仅 h11_cs8_64 命中；轮次 13 A/B 里 v13 再 +6.5%
-    "C8_H8_P64_G1_N128_CS8": dict(HB=4, PATH="v13"),
+    "C8_H8_P64_G1_N128_CS8": dict(HB=1, PATH="v13"),   # v53: h11 HB4→1（9.31→8.62us, -7.4%）
     # ---- [轮次 13d] 18:00 同进程 A/B 中 v13 >5% 加速的 8 个形状 ----
     "C16_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h03 +17.2%
     "C32_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h04 +7.8%
     "C64_H128_P64_G8_N128_CS256": dict(PATH="v13"),   # h05 +37.0%
     "C4_H16_P32_G4_N64_CS32": dict(PATH="v13"),       # h09 +8.6%
     "C7_H16_P32_G4_N64_CS16": dict(PATH="v13"),       # h10 +12.5%
-    "C4_H32_P64_G8_N128_CS128": dict(PATH="v13"),     # h12 +6.4%
+    "C4_H32_P64_G8_N128_CS128": dict(PATH="v13", HB=1),   # v53: h12 HB4→1（14.6→12.3us, -15.8%）     # h12 +6.4%
     "C8_H16_P32_G4_N64_CS8": dict(PATH="v13"),        # h15 +7.4%
 }
 _OVERRIDE = None
