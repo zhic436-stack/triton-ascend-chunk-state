@@ -79,12 +79,13 @@ _TUNE = dict(
     MIN_TILES=160,     # 保留兼容（新 HB 规则不再用它）
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
     SCALE_SIDE=0,      # v37：0 = scale 在 X 侧（v17），1 = 移到 B 侧
+    VEC_H15=1,         # 1=h15 精确形状启用 Vector 外积路径；0=逐字回退 v41
 )
 
 # ---- 主验收 5 形状：逐 shape 实测最优（sweep_v10，profile_kernel 同口径） ----
 _SHAPE_CFG = {
     # m1 441.0x (79.4us)：P=64，HB=8 在 B 复用与 tile 均衡间最优
-    "C8_H128_P64_G8": dict(HB=8, BLOCK_K=256, SCALE_BF16=1),
+    "C8_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1, PATH="v13"),   # v46: h02 v13+HB16 实测 -8.59%
     # m2 218.6x (323.4us)：大 seqlen 工作集超 L2，BK=256 收益小，取最大 HB
     "C16_H128_P64_G8": dict(HB=16, BLOCK_K=256, SCALE_BF16=1),
     # m3 199.7x (697.1us)：同上，HB=4 略优于 16（差异在噪声级）
@@ -596,6 +597,77 @@ def _chunk_state_fwd_kernel(
                       HB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16)
 
 
+@triton.jit
+def _vec_h15_kernel(
+    x_ptr, b_ptr, dt_ptr, da_ptr, cu_ptr, out_ptr,
+    C, H, P, GROUPS, N, CS,
+    x_stride_s, b_stride_s, dt_head_stride,
+    TILES_P: tl.constexpr, TILES_N: tl.constexpr,
+    BP_TILE: tl.constexpr, BN_TILE: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    tiles_h = TILES_P * TILES_N
+    tiles_c = H * tiles_h
+    c = pid // tiles_c
+    r = pid % tiles_c
+    h = r // tiles_h
+    r2 = r % tiles_h
+    pt = r2 // TILES_N
+    nt = r2 % TILES_N
+
+    s = tl.load(cu_ptr + c)
+    e = tl.load(cu_ptr + c + 1)
+    lc = e - s
+    ratio = H // GROUPS
+    g = h // ratio
+
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_p = pt * BP_TILE + tl.arange(0, BP_TILE)
+    offs_n = nt * BN_TILE + tl.arange(0, BN_TILE)
+    pmask = offs_p < P
+    nmask = offs_n < N
+
+    drow = h * dt_head_stride + c * CS
+    dA_last = tl.load(da_ptr + drow + CS - 1)
+    acc = tl.zeros([BP_TILE, BN_TILE], dtype=tl.float32)
+
+    for kb in range(0, lc, BLOCK_K):
+        kk = kb + offs_k
+        km = kk < lc
+        da_k = tl.load(da_ptr + drow + kk, mask=km, other=0.0)
+        dt_k = tl.load(dt_ptr + drow + kk, mask=km, other=0.0)
+        decay = tl.minimum(dA_last - da_k, 0.0)
+        sc = tl.exp(decay) * dt_k
+        xv = tl.load(
+            x_ptr + (s + kk)[:, None] * x_stride_s + h * P + offs_p[None, :],
+            mask=km[:, None] & pmask[None, :], other=0.0)
+        bv = tl.load(
+            b_ptr + (s + kk)[:, None] * b_stride_s + g * N + offs_n[None, :],
+            mask=km[:, None] & nmask[None, :], other=0.0)
+        xs = (xv.to(tl.bfloat16) * sc.to(tl.bfloat16)[:, None]).to(tl.bfloat16)
+        prod = xs.to(tl.float32)[:, :, None] * bv.to(tl.float32)[:, None, :]
+        acc += tl.sum(prod, 0)
+
+    so = (c * H + h) * P * N + offs_p[:, None] * N + offs_n[None, :]
+    tl.store(out_ptr + so, acc, mask=pmask[:, None] & nmask[None, :])
+
+
+def _vec_h15_run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size, states):
+    C = cu_chunk_seqlens.numel() - 1
+    _, H, P = x.shape
+    _, GROUPS, N = B.shape
+    bp, bn, bk = 32, 64, 8
+    tiles_p = triton.cdiv(P, bp)
+    tiles_n = triton.cdiv(N, bn)
+    grid = (C * H * tiles_p * tiles_n,)
+    _vec_h15_kernel[grid](
+        x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
+        C, H, P, GROUPS, N, chunk_size,
+        H * P, GROUPS * N, C * chunk_size,
+        tiles_p, tiles_n, bp, bn, bk)
+    return states
+
+
 def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
     if not isinstance(cu_chunk_seqlens, torch.Tensor):
         cu_chunk_seqlens = torch.tensor(cu_chunk_seqlens, dtype=torch.int32, device=x.device)
@@ -621,6 +693,11 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
         k2 = f"{k1}_N{dstate}_CS{chunk_size}"
         cfg.update(_SHAPE_CFG.get(k1, {}))
         cfg.update(_SHAPE_CFG.get(k2, {}))
+
+    vec_key = f"C{nchunks}_H{nheads}_P{headdim}_G{ngroups}_N{dstate}_CS{chunk_size}"
+    if int(cfg.get("VEC_H15", 1)) and vec_key == "C8_H16_P32_G4_N64_CS8":
+        _vec_h15_run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size, states)
+        return states
 
     BLOCK_P = min(int(cfg["BLOCK_P"]), triton.next_power_of_2(headdim))
     BLOCK_N = min(int(cfg["BLOCK_N"]), triton.next_power_of_2(dstate))
