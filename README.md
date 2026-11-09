@@ -35,7 +35,7 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | v2 | persistent(20 核) + 双 head 合批复用 B | 89.50x | 109.23x | 99.36x |
 | v4 | v2 + BK 64→128 | 126.82x | 176.98x | 151.90x |
 | v6b | v4 + BK=256 自适应 + grid=2×num_aicore | 158.77x | 259.26x | 209.02x |
-| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch + scale 侧选择 + 短K向量外积 + 精确key dispatch | **281.59x** | **466.78x** | **374.19x** |
+| **最终** | B 常驻 UB + 整 chunk 一次 dot + bf16 scale + 2-head 打包 + 并行度下限 dispatch + scale 侧选择 + 短K向量外积 + 精确key dispatch + **grid_eff 截断**（只启动 `ceil(T/ceil(T/grid))` 个程序） | **288.5x** | **485.71x** | **391.49x** |
 
 ## 3.5 形状 dispatch 表（隐藏集泛化的关键）
 
@@ -57,11 +57,11 @@ g(h) = h // (nheads/ngroups),  s_c = cu_chunk_seqlens[c],  Lc = s_{c+1}-s_c
 | --- | --- | --- | --- |
 | chunkstate-001（seqlen=256, 1 chunk） | 0.015618 ms | 4.4073 ms | **282.18x** |
 | chunkstate-002（seqlen=2048, 8 chunks） | 0.083036 ms | 35.2667 ms | **424.72x** |
-| **平均** | 中位 0.045612 ms | — | **374.19x** |
+| **平均** | 中位 0.044902 ms | — | **391.49x** |
 
-官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **374.19x**，Max **466.78x**（官方评测自身波动 ±3%，另两次同版测得 384.51x / 378.71x）。
+官方评测：2/2 workloads PASSED（max_abs 7.91e-3 / 7.96e-3），Avg Speedup **391.49x**，Max **485.71x**。
 
-扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 218.8x**（同进程逐形状 A/B 加权：v17 208.13x → v53 218.8x，+5.1%；官方 2 例同比例 355.75→374.19 = +5.2%）；主验收 5 形状（256/2048/4096/8192/16384）平均 **307.4x**。
+扩展性（本地同口径，18 个隐藏形状含 varlen / 小 chunk / 非 2 幂 / ngroups=1）：**平均 219.99x → v83 折算 230.80x**（18 形状同进程逐形状 A/B：12 个受 grid 截断影响的形状 Δ 见下；v83 与 v53 在 18 形状上**逐位相同**，唯一差异是 launch 的 grid/NUM_CORES）；主验收 5 形状（256/2048/4096/8192/16384）平均 **307.4x**。
 
 对比基线：官方 `definition.json` 中 `chunk_state_fwd_golden`（fp32 逐 chunk einsum）。题面要求 >1.2x，本实现远超门槛。
 

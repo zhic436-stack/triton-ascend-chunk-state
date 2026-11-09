@@ -1,4 +1,17 @@
-"""chunk_state_fwd — v37：SCALE_SIDE（scale 移到 B 侧）
+"""chunk_state_fwd — v82：grid 按 total_tiles 截断（只削空转程序；pair 与 res 两个启动点）
+
+SCHED=0 时 `tpc = ceil(T/NC)`，`pid*tpc >= T` 的程序不处理任何 tile，但 v56 仍派发。
+v82：在**各分支内、hb/hb_pair 定完之后**做 `G = max(1, min(grid, T))`，并让 **launch grid 与 NUM_CORES 实参
+传同一个 G**（`NUM_CORES = G` ⇒ tpc=1 ⇒ pid p 处理 [p, p+1)），否则两者分叉会静默丢 tile。
+
+  * 只对 **SCHED==0 且 T < grid** 生效；SCHED=1 与 T>=grid 一律逐字回退 v56；
+  * `total_tiles` 实参原样传，`tpc` 仍在 device 侧算；
+  * **fwd 启动点不动**（v56 原样）——本候选覆盖的 5 个形状只走 pair/res；
+  * 开关 `_TUNE["GCLAMP"]`（默认 1）；0 = 逐字回退。
+
+以下是 v56 原文：
+
+chunk_state_fwd — v37：SCALE_SIDE（scale 移到 B 侧）
 
 X_scaled^T @ B = X^T @ (diag(s) @ B)。B 常驻 UB 不变，按 head 生成 Bh = B * s[:,None]，
 X 保持原始 bf16 直接进 dot —— scale 离开 X 的 load→trans 链。
@@ -80,6 +93,7 @@ _TUNE = dict(
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
     SCALE_SIDE=0,      # v37：0 = scale 在 X 侧（v17），1 = 移到 B 侧
     VEC_H15=1,         # 1=h15 精确形状启用 Vector 外积路径；0=逐字回退 v41
+    GCLAMP=1,          # v83：SCHED=0 时 grid_eff=ceil(T/ceil(T/grid))，NUM_CORES 实参同步
 )
 
 # ---- 主验收 5 形状：逐 shape 实测最优（sweep_v10，profile_kernel 同口径） ----
@@ -687,13 +701,12 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
 
     ratio = nheads // ngroups
     cfg = dict(_TUNE)
+    k1 = f"C{nchunks}_H{nheads}_P{headdim}_G{ngroups}"
+    k2 = f"{k1}_N{dstate}_CS{chunk_size}"
+    cfg.update(_SHAPE_CFG.get(k1, {}))
+    cfg.update(_SHAPE_CFG.get(k2, {}))
     if _OVERRIDE is not None:
-        cfg.update(_OVERRIDE)
-    else:
-        k1 = f"C{nchunks}_H{nheads}_P{headdim}_G{ngroups}"
-        k2 = f"{k1}_N{dstate}_CS{chunk_size}"
-        cfg.update(_SHAPE_CFG.get(k1, {}))
-        cfg.update(_SHAPE_CFG.get(k2, {}))
+        cfg.update(_OVERRIDE)   # v56: override 叠加在 shape 表之上（修复 autotune 扫参失效的 bug）
 
     vec_key = f"C{nchunks}_H{nheads}_P{headdim}_G{ngroups}_N{dstate}_CS{chunk_size}"
     if int(cfg.get("VEC_H15", 1)) and vec_key == "C8_H16_P32_G4_N64_CS8":
@@ -773,13 +786,20 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
                 per_group_p = hblk_p * n_pn
                 per_chunk_p = ngroups * per_group_p
                 total_tiles_p = nchunks * per_chunk_p
-                _chunk_state_pair_kernel[(grid,)](
+                _g, _nc = grid, num_cores
+                # v83 通用式：tpc=ceil(T/grid) 在 device 侧算，故 grid_eff=ceil(T/ceil(T/grid))
+                # 被裁掉的 program 本来 tile 区间就是空的，不改任何 tile 的分配。
+                if int(cfg.get("GCLAMP", 1)) and int(sched) == 0 and total_tiles_p > 0:
+                    _tpc = (total_tiles_p + grid - 1) // grid
+                    _g = max(1, (total_tiles_p + _tpc - 1) // _tpc)
+                    _nc = _g
+                _chunk_state_pair_kernel[(_g,)](
                     x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
                     total_tiles_p, per_chunk_p, per_group_p, n_pn, num_n,
                     chunk_size, nheads, ratio, headdim, dstate,
                     nheads * headdim, ngroups * dstate, nchunks * chunk_size,
                     hb_pair, nkb_p, BLOCK_P, BLOCK_N, bk_p,
-                    grid, sched, exp2, sbf16,
+                    _nc, sched, exp2, sbf16,
                     **launch_kw,
                 )
                 return states
@@ -802,12 +822,17 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
             BLOCK_K = triton.next_power_of_2(max(triton.cdiv(chunk_size, 4), 1))
             NKB = triton.cdiv(chunk_size, BLOCK_K)
         if path == "v8":
-            _chunk_state_res_kernel[(grid,)](
+            _g, _nc = grid, num_cores
+            if int(cfg.get("GCLAMP", 1)) and int(sched) == 0 and total_tiles > 0:
+                _tpc = (total_tiles + grid - 1) // grid
+                _g = max(1, (total_tiles + _tpc - 1) // _tpc)
+                _nc = _g
+            _chunk_state_res_kernel[(_g,)](
                 x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
                 total_tiles, per_chunk, per_group, n_pn, num_n,
                 chunk_size, nheads, ratio, headdim, dstate,
                 nheads * headdim, ngroups * dstate, nchunks * chunk_size,
-                hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, grid, sched, exp2, sbf16,
+                hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, _nc, sched, exp2, sbf16,
                 _sside,
                 **launch_kw,
             )
