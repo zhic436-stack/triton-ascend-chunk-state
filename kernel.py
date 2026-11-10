@@ -89,7 +89,6 @@ _TUNE = dict(
     SCHED=0,           # 0 连续段 / 1 跨核跳跃
     EXP2=0,            # 1: exp2(x*log2e) 代替 exp(x)
     SCALE_BF16=1,
-    EXPSKIP=1,       # v108：A[h]>=0 的 head 上 exp 恒等 ⇒ 跳过（逐位相同）
     BHOISTP=1,       # v95res3-fix：B 跨 per_group 段外提（仅 h18/h07 生效）
     MIN_TILES=160,     # 保留兼容（新 HB 规则不再用它）
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
@@ -467,45 +466,18 @@ def _chunk_state_res_kernel(
 @triton.jit
 def _pair_k(x_ptr, da_ptr, dt_ptr, s, kk, km, h, headdim, col, pmask,
             x_stride_s, drow0, drow1, dA_last0, dA_last1, sel, b_blk, acc,
-            EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, EXPSKIP: tl.constexpr):
-    """v13 的一个 k 块：一次读 2 个 head 的 x（256B 行），dot 出 [2*BP,BN] 累加。
-
-    v108(EXPSKIP)：A[h]>=0 的 head 上 dA_last-dA_cs >= 0 恒成立（sign 沿 k 不变）
-    ⇒ exp(min(decay,0)) = exp(0) = 1.0 精确 ⇒ scale = dt，**逐位相同**。
-    判符号只需一次标量 load：dA_cumsum[h,c,0] = dt[h,c,0]*A[h]，dt>0。
-    """
+            EXP2: tl.constexpr, SCALE_BF16: tl.constexpr):
+    """v13 的一个 k 块：一次读 2 个 head 的 x（256B 行），dot 出 [2*BP,BN] 累加。"""
     da0 = tl.load(da_ptr + drow0 + kk, mask=km, other=0.0)
     da1 = tl.load(da_ptr + drow1 + kk, mask=km, other=0.0)
     dt0 = tl.load(dt_ptr + drow0 + kk, mask=km, other=0.0)
     dt1 = tl.load(dt_ptr + drow1 + kk, mask=km, other=0.0)
-    if EXPSKIP:
-        p0 = tl.load(da_ptr + drow0) >= 0.0
-        p1 = tl.load(da_ptr + drow1) >= 0.0
-        if EXP2:
-            if p0:
-                sc0 = dt0
-            else:
-                sc0 = tl.exp2(tl.minimum(dA_last0 - da0, 0.0) * 1.4426950408889634) * dt0
-            if p1:
-                sc1 = dt1
-            else:
-                sc1 = tl.exp2(tl.minimum(dA_last1 - da1, 0.0) * 1.4426950408889634) * dt1
-        else:
-            if p0:
-                sc0 = dt0
-            else:
-                sc0 = tl.exp(tl.minimum(dA_last0 - da0, 0.0)) * dt0
-            if p1:
-                sc1 = dt1
-            else:
-                sc1 = tl.exp(tl.minimum(dA_last1 - da1, 0.0)) * dt1
+    if EXP2:
+        sc0 = tl.exp2(tl.minimum(dA_last0 - da0, 0.0) * 1.4426950408889634) * dt0
+        sc1 = tl.exp2(tl.minimum(dA_last1 - da1, 0.0) * 1.4426950408889634) * dt1
     else:
-        if EXP2:
-            sc0 = tl.exp2(tl.minimum(dA_last0 - da0, 0.0) * 1.4426950408889634) * dt0
-            sc1 = tl.exp2(tl.minimum(dA_last1 - da1, 0.0) * 1.4426950408889634) * dt1
-        else:
-            sc0 = tl.exp(tl.minimum(dA_last0 - da0, 0.0)) * dt0
-            sc1 = tl.exp(tl.minimum(dA_last1 - da1, 0.0)) * dt1
+        sc0 = tl.exp(tl.minimum(dA_last0 - da0, 0.0)) * dt0
+        sc1 = tl.exp(tl.minimum(dA_last1 - da1, 0.0)) * dt1
     xv = tl.load(x_ptr + (s + kk)[:, None] * x_stride_s + h * headdim + col[None, :],
                  mask=km[:, None] & pmask[None, :], other=0.0)
     if SCALE_BF16:
@@ -527,7 +499,7 @@ def _pair_tile(
     x_stride_s, b_stride_s, dt_head_stride,
     HB: tl.constexpr, NKB: tl.constexpr,
     BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, EXPSKIP: tl.constexpr,
+    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr,
 ):
     """v13 tile：2 个 head 拼 M 维（MB=2*BLOCK_P），x 一次读 256B 行，B 常驻 UB。
 
@@ -588,18 +560,18 @@ def _pair_tile(
         acc = tl.zeros([MB, BLOCK_N], dtype=tl.float32)
         acc = _pair_k(x_ptr, da_ptr, dt_ptr, s, k0, k0 < lc, h, headdim,
                       col, pmask, x_stride_s, drow0, drow1, dA_last0, dA_last1,
-                      sel, b0, acc, EXP2, SCALE_BF16, EXPSKIP)
+                      sel, b0, acc, EXP2, SCALE_BF16)
         if NKB > 1:
             acc = _pair_k(x_ptr, da_ptr, dt_ptr, s, k1, k1 < lc, h, headdim,
                           col, pmask, x_stride_s, drow0, drow1, dA_last0, dA_last1,
-                          sel, b1, acc, EXP2, SCALE_BF16, EXPSKIP)
+                          sel, b1, acc, EXP2, SCALE_BF16)
         if NKB > 2:
             acc = _pair_k(x_ptr, da_ptr, dt_ptr, s, k2, k2 < lc, h, headdim,
                           col, pmask, x_stride_s, drow0, drow1, dA_last0, dA_last1,
-                          sel, b2, acc, EXP2, SCALE_BF16, EXPSKIP)
+                          sel, b2, acc, EXP2, SCALE_BF16)
             acc = _pair_k(x_ptr, da_ptr, dt_ptr, s, k3, k3 < lc, h, headdim,
                           col, pmask, x_stride_s, drow0, drow1, dA_last0, dA_last1,
-                          sel, b3, acc, EXP2, SCALE_BF16, EXPSKIP)
+                          sel, b3, acc, EXP2, SCALE_BF16)
 
         # states 中相邻 head 连续：col 线性跨 2*headdim，一次 store 覆盖两个 head
         so = (c * nheads + h) * stride_head + col[:, None] * dstate + n[None, :]
@@ -615,7 +587,7 @@ def _chunk_state_pair_kernel(
     HB: tl.constexpr, NKB: tl.constexpr,
     BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     NUM_CORES: tl.constexpr, SCHED: tl.constexpr,
-    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, EXPSKIP: tl.constexpr,
+    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if SCHED == 0:
@@ -626,14 +598,14 @@ def _chunk_state_pair_kernel(
                        t, per_chunk, per_group, n_pn, num_n,
                        chunk_size, nheads, ratio, headdim, dstate,
                        x_stride_s, b_stride_s, dt_head_stride,
-                       HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16, EXPSKIP)
+                       HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16)
     else:
         for t in range(pid, total_tiles, NUM_CORES):
             _pair_tile(x_ptr, b_ptr, dt_ptr, da_ptr, cu_ptr, out_ptr,
                        t, per_chunk, per_group, n_pn, num_n,
                        chunk_size, nheads, ratio, headdim, dstate,
                        x_stride_s, b_stride_s, dt_head_stride,
-                       HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16, EXPSKIP)
+                       HB, NKB, BLOCK_P, BLOCK_N, BLOCK_K, EXP2, SCALE_BF16)
 
 
 @triton.jit
@@ -762,7 +734,7 @@ def _chunk_state_fwd_kernel(
     x_stride_s, b_stride_s, dt_head_stride,
     HB: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr, NUM_CORES: tl.constexpr, SCHED: tl.constexpr,
-    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr, EXPSKIP: tl.constexpr,
+    EXP2: tl.constexpr, SCALE_BF16: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if SCHED == 0:
@@ -895,7 +867,6 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
     grid = max(1, num_cores * int(cfg["NC_MULT"]))
     sched = int(cfg["SCHED"])
     exp2 = int(cfg["EXP2"])
-    expskip = int(cfg.get("EXPSKIP", 1))
     sbf16 = int(cfg["SCALE_BF16"])
     # v41 dispatch：只有 dstate < headdim 时把 scale 移到 B 侧（乘法量表：K×N < K×P）
     _sside = int(cfg["SCALE_SIDE"])
@@ -974,7 +945,7 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
                     chunk_size, nheads, ratio, headdim, dstate,
                     nheads * headdim, ngroups * dstate, nchunks * chunk_size,
                     hb_pair, nkb_p, BLOCK_P, BLOCK_N, bk_p,
-                    _nc, sched, exp2, sbf16, expskip,
+                    _nc, sched, exp2, sbf16,
                     **launch_kw,
                 )
                 return states
