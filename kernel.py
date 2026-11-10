@@ -1,4 +1,17 @@
-"""chunk_state_fwd — v37：SCALE_SIDE（scale 移到 B 侧）
+"""chunk_state_fwd — v82：grid 按 total_tiles 截断（只削空转程序；pair 与 res 两个启动点）
+
+SCHED=0 时 `tpc = ceil(T/NC)`，`pid*tpc >= T` 的程序不处理任何 tile，但 v56 仍派发。
+v82：在**各分支内、hb/hb_pair 定完之后**做 `G = max(1, min(grid, T))`，并让 **launch grid 与 NUM_CORES 实参
+传同一个 G**（`NUM_CORES = G` ⇒ tpc=1 ⇒ pid p 处理 [p, p+1)），否则两者分叉会静默丢 tile。
+
+  * 只对 **SCHED==0 且 T < grid** 生效；SCHED=1 与 T>=grid 一律逐字回退 v56；
+  * `total_tiles` 实参原样传，`tpc` 仍在 device 侧算；
+  * **fwd 启动点不动**（v56 原样）——本候选覆盖的 5 个形状只走 pair/res；
+  * 开关 `_TUNE["GCLAMP"]`（默认 1）；0 = 逐字回退。
+
+以下是 v56 原文：
+
+chunk_state_fwd — v37：SCALE_SIDE（scale 移到 B 侧）
 
 X_scaled^T @ B = X^T @ (diag(s) @ B)。B 常驻 UB 不变，按 head 生成 Bh = B * s[:,None]，
 X 保持原始 bf16 直接进 dot —— scale 离开 X 的 load→trans 链。
@@ -76,11 +89,12 @@ _TUNE = dict(
     SCHED=0,           # 0 连续段 / 1 跨核跳跃
     EXP2=0,            # 1: exp2(x*log2e) 代替 exp(x)
     SCALE_BF16=1,
-    BHOISTP=0,        # v95pure：res 路径按 (c,g) 段外提 B（仅 h18）      # bf16 scale：去掉 [BK,BP] fp32 临时量，BK=256 不溢 UB
+    BHOISTP=0,      # bf16 scale：去掉 [BK,BP] fp32 临时量，BK=256 不溢 UB
     MIN_TILES=160,     # 保留兼容（新 HB 规则不再用它）
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
     SCALE_SIDE=0,      # v37：0 = scale 在 X 侧（v17），1 = 移到 B 侧
     VEC_H15=1,         # 1=h15 精确形状启用 Vector 外积路径；0=逐字回退 v41
+    GCLAMP=1,          # v83：SCHED=0 时 grid_eff=ceil(T/ceil(T/grid))，NUM_CORES 实参同步
 )
 
 # ---- 主验收 5 形状：逐 shape 实测最优（sweep_v10，profile_kernel 同口径） ----
@@ -889,7 +903,9 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
 
     # ---- v17 规则化 dispatch：H=128 且 seqlen>=4096 且 P=64 的大形状 → 2-head 打包 ----
     # 依据：同族 h03/h04/h05（H128/G8/4096~16384）v13 快 +21%/+8%/+24%；
-    # 探针 H128/G16/8192 快 +16%；而 H128/2048（h02）v8 快 20%，故门槛设在 4096。
+    # 探针 H128/G16/8192 快 +16%；H128/2048（h02）的 v8-vs-v13 旧结论「v8 快 20%」**已被推翻**：
+    #   2026-11-11 00:45 同进程 A/B（HB=16、T=64 相同，只差 PATH）：v8 慢 **+11.84%**（3 块 +11.47/+11.67/+12.39）；
+    #   且 11/08 v46 审计记录「h02 v13+HB16 (-10.2%)」与该 A/B 一致 ⇒ **h02 用 v13 是对的**，故门槛仍设在 4096。
     # 只影响未命中精确 key 的隐藏形状，18 形状集合行为不变。
     if (path == "v8" and nheads == 128 and headdim == 64
             and nchunks * chunk_size >= 4096):
@@ -916,13 +932,20 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
                 per_group_p = hblk_p * n_pn
                 per_chunk_p = ngroups * per_group_p
                 total_tiles_p = nchunks * per_chunk_p
-                _chunk_state_pair_kernel[(grid,)](
+                _g, _nc = grid, num_cores
+                # v83 通用式：tpc=ceil(T/grid) 在 device 侧算，故 grid_eff=ceil(T/ceil(T/grid))
+                # 被裁掉的 program 本来 tile 区间就是空的，不改任何 tile 的分配。
+                if int(cfg.get("GCLAMP", 1)) and int(sched) == 0 and total_tiles_p > 0:
+                    _tpc = (total_tiles_p + grid - 1) // grid
+                    _g = max(1, (total_tiles_p + _tpc - 1) // _tpc)
+                    _nc = _g
+                _chunk_state_pair_kernel[(_g,)](
                     x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
                     total_tiles_p, per_chunk_p, per_group_p, n_pn, num_n,
                     chunk_size, nheads, ratio, headdim, dstate,
                     nheads * headdim, ngroups * dstate, nchunks * chunk_size,
                     hb_pair, nkb_p, BLOCK_P, BLOCK_N, bk_p,
-                    grid, sched, exp2, sbf16,
+                    _nc, sched, exp2, sbf16,
                     **launch_kw,
                 )
                 return states
@@ -945,27 +968,32 @@ def run(B, x, dt, dA_cumsum, cu_chunk_seqlens, chunk_size):
             BLOCK_K = triton.next_power_of_2(max(triton.cdiv(chunk_size, 4), 1))
             NKB = triton.cdiv(chunk_size, BLOCK_K)
         if path == "v8":
+            _g, _nc = grid, num_cores
+            if int(cfg.get("GCLAMP", 1)) and int(sched) == 0 and total_tiles > 0:
+                _tpc = (total_tiles + grid - 1) // grid
+                _g = max(1, (total_tiles + _tpc - 1) // _tpc)
+                _nc = _g
             _bp = int((_OVERRIDE or {}).get("BHOISTP", _TUNE.get("BHOISTP", 0))) and vec_key in (
-                    "C8_H32_P128_G8_N128_CS256",   # h18 T=256 per_group=4 实测 -14.72%
-                    "C4_H32_P128_G8_N128_CS256",   # h07 T=128 per_group=4 实测  -8.59%
+                    "C8_H32_P128_G8_N128_CS256",   # h18 T=256 -14.72%
+                    "C4_H32_P128_G8_N128_CS256",   # h07 T=128 -8.59%
                 )
             if _bp:
-                _chunk_state_res_kernel_bp[(grid,)](
+                _chunk_state_res_kernel_bp[(_g,)](
                     x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
                     total_tiles, per_chunk, per_group, n_pn, num_n,
                     chunk_size, nheads, ratio, headdim, dstate,
                     nheads * headdim, ngroups * dstate, nchunks * chunk_size,
-                    hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, grid, sched, exp2, sbf16,
+                    hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, _nc, sched, exp2, sbf16,
                     _sside, 1,
                     **launch_kw,
                 )
                 return states
-            _chunk_state_res_kernel[(grid,)](
+            _chunk_state_res_kernel[(_g,)](
                 x, B, dt, dA_cumsum, cu_chunk_seqlens, states,
                 total_tiles, per_chunk, per_group, n_pn, num_n,
                 chunk_size, nheads, ratio, headdim, dstate,
                 nheads * headdim, ngroups * dstate, nchunks * chunk_size,
-                hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, grid, sched, exp2, sbf16,
+                hb, NKB, BLOCK_P, BLOCK_N, BLOCK_K, _nc, sched, exp2, sbf16,
                 _sside,
                 **launch_kw,
             )
