@@ -89,7 +89,7 @@ _TUNE = dict(
     SCHED=0,           # 0 连续段 / 1 跨核跳跃
     EXP2=0,            # 1: exp2(x*log2e) 代替 exp(x)
     SCALE_BF16=1,
-    BHOISTP=0,      # bf16 scale：去掉 [BK,BP] fp32 临时量，BK=256 不溢 UB
+    BHOISTP=1,       # v95res3-fix：B 跨 per_group 段外提（仅 h18/h07 生效）
     MIN_TILES=160,     # 保留兼容（新 HB 规则不再用它）
     NUM_STAGES=0,      # 0 = 用 triton-ascend 默认(2)；>0 传 num_stages=<n> 开多级流水
     SCALE_SIDE=0,      # v37：0 = scale 在 X 侧（v17），1 = 移到 B 侧
